@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from ..contracts import Evidence, RunState, Stage
-from ..literature import Literature, novelty_coverage
+from ..literature import Literature, novelty_coverage, strip_run_metadata
 from ..workflow import get_workflow
 
 if TYPE_CHECKING:
@@ -30,9 +30,10 @@ def extract_limitations(
     context: dict[str, Any] = {}
     if c.mode == "live":
         retriever = engine.literature or Literature(c)
-        refs = _topic_search(retriever)(
-            s.title + " " + s.objective[:1000], c.pipeline.novelty_references
-        )
+        # Search the scientific brief only: run-title decorations such as
+        # "(DeepSeek, 64k out)" must not become literature keywords.
+        search_text = strip_run_metadata(f"{s.title} {s.objective[:1000]}".strip())
+        refs = _topic_search(retriever)(search_text, c.pipeline.novelty_references)
         known = {e.id: e for e in s.evidence}
         known.update({e.id: e for e in refs})
         s.evidence = list(known.values())

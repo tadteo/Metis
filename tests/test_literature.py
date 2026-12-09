@@ -10,13 +10,17 @@ from autoresearch.config import LiteratureConfig, ResearchConfig
 from autoresearch.literature import (
     ArxivProvider,
     CrossrefProvider,
+    EuropePMCProvider,
     Literature,
     ProviderResult,
+    PubMedProvider,
     SemanticScholarProvider,
     arxiv_expression,
     keyword_query,
     novelty_coverage,
     query_terms,
+    strip_run_metadata,
+    biomedical_query,
 )
 
 
@@ -80,8 +84,8 @@ def test_multiple_providers_keep_failures_exact_sources_and_limits():
     report = literature.last_report
     assert report["providers"][0]["http_status"] == 429
     # A persistent 429 is retried a bounded number of times, then recorded as a failure.
-    assert sleeps == [2.0, 4.0]
-    assert [e["gave_up"] for e in report["providers"][0]["backoff"]] == [False, False, True]
+    assert sleeps == [2.0, 4.0, 8.0, 16.0]
+    assert [e["gave_up"] for e in report["providers"][0]["backoff"]] == [False, False, False, False, True]
     assert "secret" not in json.dumps(report)
     assert report["providers"][1]["raw_response"] == '{"query": "regression"}'
     assert report["providers"][1]["response_sha256"]
@@ -410,6 +414,29 @@ def test_query_terms_drop_stopwords_code_tokens_and_numbers():
         keyword_query("ridge", "sentence")
 
 
+def test_biomedical_query_keeps_hyphenated_alleles():
+    q = "HLA-A33 enterovirus EV71 susceptibility (DeepSeek, 64k out)"
+    built = biomedical_query(q, "topic")
+    assert "hla-a33" in built
+    assert "deepseek" not in built and "64k" not in built
+    assert " AND (" in built and " OR " in built
+
+
+def test_query_terms_drop_run_config_and_token_budget_tokens():
+    polluted = (
+        "HLA type and enterovirus susceptibility (DeepSeek, 64k out) "
+        "Why carrying HLA-A33 raises EV71 risk"
+    )
+    terms = query_terms(polluted)
+    assert "deepseek" not in terms and "64k" not in terms
+    assert "hla" in terms and "enterovirus" in terms
+    topic = keyword_query(polluted, "topic")
+    assert "deepseek" not in topic and "64k" not in topic
+    cleaned = strip_run_metadata(polluted)
+    assert "DeepSeek" not in cleaned and "64k" not in cleaned
+    assert "HLA type and enterovirus susceptibility" in cleaned
+
+
 def test_arxiv_hypothesis_query_is_bounded_not_thirty_anded_terms(monkeypatch):
     monkeypatch.setattr("autoresearch.literature.ARXIV_LAST_REQUEST", 0)
     monkeypatch.setattr("autoresearch.literature.time.sleep", lambda seconds: None)
@@ -513,9 +540,9 @@ def test_transient_backoff_is_bounded_capped_and_skips_permanent_errors(monkeypa
     sleeps: list[float] = []
     literature.sleep = sleeps.append
     assert literature.search_external("ridge regression", 12) == []
-    assert sleeps == [60.0, 60.0]  # Retry-After honoured but each wait capped; never infinite
+    assert sleeps == [90.0, 90.0, 90.0, 90.0]  # Retry-After honoured but each wait capped; never infinite
     s2, crossref = literature.last_report["providers"]
-    assert [e["gave_up"] for e in s2["backoff"]] == [False, False, True]
+    assert [e["gave_up"] for e in s2["backoff"]] == [False, False, False, False, True]
     assert s2["http_status"] == 503 and s2["provider_query"] == "ridge regression"
     assert crossref["backoff"] == [
         {
@@ -584,24 +611,33 @@ T5_TITLE = "Exploring the Limits of Transfer Learning with a Unified Text-to-Tex
 
 def test_title_lookup_sends_hyphenated_title_unchanged_to_every_provider(monkeypatch):
     monkeypatch.setattr("autoresearch.literature.ARXIV_LAST_REQUEST", 0)
+    monkeypatch.setattr("autoresearch.literature.PUBMED_LAST_REQUEST", 0)
+    monkeypatch.setattr("autoresearch.literature.EUROPE_PMC_LAST_REQUEST", 0)
     monkeypatch.setattr("autoresearch.literature.time.sleep", lambda seconds: None)
     sent = {}
 
     def handler(request):
         params = request.url.params
-        if request.url.host == "export.arxiv.org":
+        host = request.url.host
+        if host == "export.arxiv.org":
             sent["arxiv"] = params["search_query"]
             return httpx.Response(200, text='<feed xmlns="http://www.w3.org/2005/Atom"></feed>')
-        if request.url.host == "api.crossref.org":
+        if host == "api.crossref.org":
             sent["crossref"] = params["query.bibliographic"]
             return httpx.Response(200, json={"message": {"items": [], "total-results": 0}})
+        if host == "eutils.ncbi.nlm.nih.gov":
+            sent["pubmed"] = params["term"]
+            return httpx.Response(200, json={"esearchresult": {"count": "0", "idlist": []}})
+        if host == "www.ebi.ac.uk":
+            sent["europe_pmc"] = params["query"]
+            return httpx.Response(200, json={"hitCount": 0, "resultList": {"result": []}})
         sent["semantic_scholar"] = params["query"]
         return httpx.Response(200, json={"total": 0, "data": []})
 
     mock_network(monkeypatch, handler)
     literature = Literature(ResearchConfig(literature=LiteratureConfig(full_text=False)))
     literature.search_external(T5_TITLE, 5)  # citation audit's call: default title mode
-    assert sent["semantic_scholar"] == sent["crossref"] == T5_TITLE
+    assert sent["semantic_scholar"] == sent["crossref"] == sent["pubmed"] == sent["europe_pmc"] == T5_TITLE
     assert sent["arxiv"] == " AND ".join(
         f"all:{word}"
         for word in "Exploring the Limits of Transfer Learning with a Unified Text-to-Text "
@@ -610,6 +646,8 @@ def test_title_lookup_sends_hyphenated_title_unchanged_to_every_provider(monkeyp
     report = literature.last_report
     assert report["query_kind"] == "title"
     assert [p["provider_query"] for p in report["providers"]] == [
+        T5_TITLE,
+        T5_TITLE,
         T5_TITLE,
         sent["arxiv"],
         T5_TITLE,
@@ -700,7 +738,7 @@ def test_retry_after_http_date_past_zero_and_non_finite_values():
     assert past["retry_after"] == 0.0 and past["delay"] == 4.0  # backoff floor, not immediate
     assert retry_decision(_status_error(503, "0"), 1)["delay"] == 2.0
     infinite = retry_decision(_status_error(429, "inf"), 1)
-    assert infinite["retry_after"] == infinite["delay"] == 60.0
+    assert infinite["retry_after"] == infinite["delay"] == 90.0
     assert json.dumps(infinite)  # finite: valid JSON in saved reports
     assert retry_decision(_status_error(429, "nan"), 1)["retry_after"] is None
     assert not retry_decision(_status_error(400, ""), 1)["transient"]

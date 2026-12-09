@@ -30,10 +30,18 @@ from .contracts import Evidence
 MAX_RESPONSE_BYTES = 4_000_000
 ARXIV_LOCK = threading.Lock()
 ARXIV_LAST_REQUEST = 0.0
+PUBMED_LOCK = threading.Lock()
+PUBMED_LAST_REQUEST = 0.0
+EUROPE_PMC_LOCK = threading.Lock()
+EUROPE_PMC_LAST_REQUEST = 0.0
 # Bounded transient-failure policy shared with the official-writer discovery worker.
-RETRY_ATTEMPTS = 3
-MAX_BACKOFF_SECONDS = 60.0
+# Keyless Semantic Scholar often needs more than three short waits before a 429 clears.
+RETRY_ATTEMPTS = 5
+MAX_BACKOFF_SECONDS = 90.0
 MAX_QUERY_TERMS = 8
+# Minimum polite spacing for NCBI E-utilities / Europe PMC without an API key.
+PUBMED_MIN_INTERVAL = 0.4
+EUROPE_PMC_MIN_INTERVAL = 0.25
 # Query kinds. "title": exact lookups (citation audit, writer task foci and hints, review
 # queries) are sent as written, as before. "topic": free text such as a hypothesis is
 # reduced to salient terms before reaching a built-in provider.
@@ -52,7 +60,9 @@ _STOPWORDS = frozenset(
     whom why will with within without would yet you your
     andnot approach based compared hypothesis hypothesize hypothesized improve improves
     improving method methods new novel paper propose proposed research result results show
-    shows study surpass surpasses use used using versus vs whereas""".split()
+    shows study surpass surpasses use used using versus vs whereas
+    carrying certain person people makes make raising raises likely first generate then
+    search literature supporting contradicting evidence""".split()
 )
 _CODE = frozenset("py ipynb json yaml yml csv txt cfg toml sh md pt pth pkl npy npz".split())
 _CODE_TOKEN = re.compile(
@@ -60,6 +70,20 @@ _CODE_TOKEN = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC = re.compile(r"[\d.,eE+-]+")
+# Provider/model names and run-title decorations must never become literature keywords.
+_CONFIG_TOKENS = frozenset(
+    """deepseek openai anthropic google gemini claude gpt chatgpt gemma llama mistral qwen
+    flash pro turbo opus sonnet haiku o1 o3 o4 kimi kimi-k2 grok xai metis scientisttwo
+    autoresearch vllm ollama together fireworks openrouter replicate huggingface hf
+    thinking reasoner chat completion completions tokens token context window out max
+    temperature top-p topp provider model models api key keys preset presets""".split()
+)
+_TOKEN_BUDGET = re.compile(r"^\d+k$", re.IGNORECASE)
+_RUN_METADATA_PAREN = re.compile(
+    r"\((?:[^()]*\b(?:deepseek|openai|anthropic|gpt|claude|gemini|flash|pro|tokens?|out|"
+    r"context|window|v\d+|\d+k)\b[^()]*)\)",
+    re.IGNORECASE,
+)
 
 
 def query_terms(query: str, limit: int = MAX_QUERY_TERMS) -> list[str]:
@@ -79,6 +103,8 @@ def query_terms(query: str, limit: int = MAX_QUERY_TERMS) -> list[str]:
             if (
                 term in _STOPWORDS
                 or term in _CODE
+                or term in _CONFIG_TOKENS
+                or _TOKEN_BUDGET.fullmatch(term)
                 or len(term) < 2
                 or _NUMERIC.fullmatch(term)
                 or term in terms
@@ -99,12 +125,53 @@ def keyword_query(query: str, kind: str = TOPIC_QUERY) -> str:
 
     Hyphens in keyword terms become spaces (Semantic Scholar matches nothing else). A topic
     with no salient term falls back to the raw text rather than resurrecting dropped tokens.
+    Run-title decorations such as ``(DeepSeek, 64k out)`` are stripped before topic reduction
+    so model/token metadata never becomes a Crossref or Semantic Scholar term.
     """
     _check_kind(kind)
-    terms = query_terms(query) if kind == TOPIC_QUERY else []
+    cleaned = strip_run_metadata(query) if kind == TOPIC_QUERY else query
+    terms = query_terms(cleaned) if kind == TOPIC_QUERY else []
     if not terms:
-        return query[:1000]
+        return cleaned[:1000] if kind == TOPIC_QUERY else query[:1000]
     return " ".join(term.replace("-", " ") for term in terms)
+
+
+def strip_run_metadata(text: str) -> str:
+    """Remove parenthetical run/config decorations from a title or free-text search string.
+
+    Literature queries must come from the scientific brief, not from provider names, model
+    ids, or output-token settings that operators sometimes embed in the run title.
+    """
+    cleaned = _RUN_METADATA_PAREN.sub(" ", text)
+    return re.sub(r"[ \t]+", " ", cleaned).strip()
+
+
+def biomedical_query(query: str, kind: str = TOPIC_QUERY) -> str:
+    """PubMed / Europe PMC query text: keep hyphenated alleles; avoid over-AND-ing synonyms.
+
+    Semantic Scholar needs hyphens flattened; NCBI and Europe PMC match ``HLA-A33`` and
+    ``EV71`` better when the hyphen (or compact token) is preserved. Requiring every
+    salient term with AND often zeroes PubMed (e.g. HLA-A33 AND enterovirus AND EV71),
+    so the lead term is required and the rest form an OR group.
+    """
+    _check_kind(kind)
+    cleaned = strip_run_metadata(query) if kind == TOPIC_QUERY else query
+    if kind != TOPIC_QUERY:
+        return cleaned[:1000]
+    terms = query_terms(cleaned)
+    if not terms:
+        return cleaned[:1000]
+    if len(terms) == 1:
+        return terms[0][:1000]
+    # Prefer hyphenated alleles / longer tokens as the required lead so broad words
+    # like "class" do not dominate PubMed (which ANDs the lead against an OR group).
+    lead_index = min(
+        range(len(terms)),
+        key=lambda i: (0 if "-" in terms[i] else 1, -len(terms[i]), i),
+    )
+    lead = terms[lead_index]
+    rest = [term for i, term in enumerate(terms) if i != lead_index]
+    return f"{lead} AND ({' OR '.join(rest)})"[:1000]
 
 
 def arxiv_expression(query: str, kind: str = TOPIC_QUERY) -> str:
@@ -115,9 +182,10 @@ def arxiv_expression(query: str, kind: str = TOPIC_QUERY) -> str:
     Title lookups (and topics with no salient term) keep the established conjunction.
     """
     _check_kind(kind)
-    terms = query_terms(query) if kind == TOPIC_QUERY else []
+    cleaned = strip_run_metadata(query) if kind == TOPIC_QUERY else query
+    terms = query_terms(cleaned) if kind == TOPIC_QUERY else []
     if not terms:
-        words = re.findall(r"[\w-]+", query, flags=re.UNICODE)[:30]
+        words = re.findall(r"[\w-]+", cleaned if kind == TOPIC_QUERY else query, flags=re.UNICODE)[:30]
         return " AND ".join(f"all:{word}" for word in words)
     fields = [f'all:"{term.replace("-", " ")}"' if "-" in term else f"all:{term}" for term in terms]
     required, optional = fields[:ARXIV_REQUIRED_TERMS], fields[ARXIV_REQUIRED_TERMS:]
@@ -448,13 +516,276 @@ class ArxivProvider:
         )
 
 
+def _polite_get(
+    lock: threading.Lock,
+    last_attr: str,
+    min_interval: float,
+    client_timeout: float,
+    url: str,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Space successive calls to a rate-limited public API and perform the GET."""
+    globals_dict = globals()
+    with lock:
+        delay = min_interval - (time.monotonic() - globals_dict[last_attr])
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
+                return _get(client, url, **kwargs)
+        finally:
+            globals_dict[last_attr] = time.monotonic()
+
+
+class PubMedProvider:
+    """NCBI E-utilities PubMed search (esearch + efetch). No API key required for light use."""
+
+    name = "pubmed"
+    esearch_endpoint = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+    efetch_endpoint = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+
+    def __init__(self, timeout: float = 30, email: str = "metis-literature@localhost"):
+        self.timeout, self.email = timeout, email
+
+    query_kinds = QUERY_KINDS
+
+    @staticmethod
+    def provider_query(query: str, kind: str = TITLE_QUERY) -> str:
+        return biomedical_query(query, kind)
+
+    def search(
+        self, query: str, count: int, cutoff: str, kind: str = TITLE_QUERY
+    ) -> ProviderResult:
+        term = self.provider_query(query, kind)
+        if cutoff:
+            # PubMed date range filter: publications on or before the cutoff day.
+            term = (
+                f"({term}) AND "
+                f"(0001/01/01[Date - Publication] : {cutoff.replace('-', '/')}[Date - Publication])"
+            )
+        params: dict[str, Any] = {
+            "db": "pubmed",
+            "term": term,
+            "retmax": min(count, 100),
+            "retmode": "json",
+            "sort": "relevance",
+            "tool": "metis",
+            "email": self.email,
+        }
+        response = _polite_get(
+            PUBMED_LOCK, "PUBMED_LAST_REQUEST", PUBMED_MIN_INTERVAL, self.timeout,
+            self.esearch_endpoint, params=params,
+        )
+        payload = response.json()
+        ids = payload.get("esearchresult", {}).get("idlist", []) or []
+        total_raw = payload.get("esearchresult", {}).get("count")
+        total = int(total_raw) if total_raw not in (None, "") else None
+        papers: list[Evidence] = []
+        raw_parts = [response.text]
+        if ids:
+            fetch_params = {
+                "db": "pubmed",
+                "id": ",".join(ids[: min(count, 100)]),
+                "retmode": "xml",
+                "rettype": "abstract",
+                "tool": "metis",
+                "email": self.email,
+            }
+            fetch = _polite_get(
+                PUBMED_LOCK, "PUBMED_LAST_REQUEST", PUBMED_MIN_INTERVAL, self.timeout,
+                self.efetch_endpoint, params=fetch_params,
+            )
+            raw_parts.append(fetch.text)
+            if "<!DOCTYPE" in fetch.text.upper() and "<!ENTITY" in fetch.text.upper():
+                raise ValueError("unsafe XML declaration in PubMed response")
+            # NCBI PubMed XML has no external DTD entities we need; reject ENTITY decls above.
+            root = ET.fromstring(fetch.text)  # noqa: S314
+            for article in root.findall(".//PubmedArticle"):
+                papers.append(self._parse_article(article))
+        return ProviderResult(
+            papers,
+            total,
+            "\n".join(raw_parts),
+            self.esearch_endpoint,
+            params,
+        )
+
+    def _parse_article(self, article: ET.Element) -> Evidence:
+        medline = article.find("MedlineCitation")
+        article_node = medline.find("Article") if medline is not None else None
+        pmid = (medline.findtext("PMID") if medline is not None else None) or ""
+        title = ""
+        if article_node is not None:
+            title_node = article_node.find("ArticleTitle")
+            if title_node is not None:
+                title = " ".join("".join(title_node.itertext()).split())
+        abstracts = []
+        if article_node is not None:
+            for node in article_node.findall(".//AbstractText"):
+                label = node.attrib.get("Label")
+                chunk = "".join(node.itertext()).strip()
+                if not chunk:
+                    continue
+                abstracts.append(f"{label}: {chunk}" if label else chunk)
+        abstract = plain_text("\n".join(abstracts))
+        doi = ""
+        pubmed_data = article.find("PubmedData")
+        if pubmed_data is not None:
+            for article_id in pubmed_data.findall(".//ArticleId"):
+                if article_id.attrib.get("IdType") == "doi" and article_id.text:
+                    doi = article_id.text.lower().strip()
+                    break
+        published = ""
+        if article_node is not None:
+            pub = article_node.find("Journal/JournalIssue/PubDate")
+            if pub is not None:
+                year = pub.findtext("Year")
+                month = pub.findtext("Month")
+                day = pub.findtext("Day")
+                month_map = {
+                    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+                    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+                }
+                month_n = None
+                if month:
+                    month_n = int(month) if month.isdigit() else month_map.get(month[:3].title())
+                parts = [int(year) if year and year.isdigit() else None, month_n]
+                if day and day.isdigit():
+                    parts.append(int(day))
+                published = _date(parts)
+        url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "https://pubmed.ncbi.nlm.nih.gov/"
+        identifiers: dict[str, str] = {}
+        if pmid:
+            identifiers["pmid"] = pmid
+        if doi:
+            identifiers["doi"] = doi
+        return _evidence(
+            {
+                "title": title or f"PubMed {pmid}",
+                "url": url,
+                "abstract": abstract,
+                "provider": self.name,
+                "identifiers": identifiers,
+                "published_at": published,
+                "retrieval": {
+                    "record": {"pmid": pmid, "doi": doi},
+                    "venue": "PubMed",
+                    "content_level": "abstract" if abstract else "metadata",
+                },
+            }
+        )
+
+
+class EuropePMCProvider:
+    """Europe PMC REST search; returns abstracts and open-access full-text URLs when present."""
+
+    name = "europe_pmc"
+    endpoint = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+
+    def __init__(self, timeout: float = 45):
+        self.timeout = timeout
+
+    query_kinds = QUERY_KINDS
+
+    @staticmethod
+    def provider_query(query: str, kind: str = TITLE_QUERY) -> str:
+        return biomedical_query(query, kind)
+
+    def search(
+        self, query: str, count: int, cutoff: str, kind: str = TITLE_QUERY
+    ) -> ProviderResult:
+        expression = self.provider_query(query, kind)
+        if cutoff:
+            expression = f"({expression}) AND (FIRST_PDATE:[0001-01-01 TO {cutoff}])"
+        params: dict[str, Any] = {
+            "query": expression,
+            "format": "json",
+            "pageSize": min(count, 100),
+            "resultType": "core",
+        }
+        response = _polite_get(
+            EUROPE_PMC_LOCK, "EUROPE_PMC_LAST_REQUEST", EUROPE_PMC_MIN_INTERVAL, self.timeout,
+            self.endpoint, params=params,
+        )
+        data = response.json()
+        papers: list[Evidence] = []
+        for item in data.get("resultList", {}).get("result", []) or []:
+            abstract = plain_text(item.get("abstractText") or "")
+            doi = str(item.get("doi") or "").lower().strip()
+            pmid = str(item.get("pmid") or "").strip()
+            pmcid = str(item.get("pmcid") or "").strip()
+            identifiers: dict[str, str] = {}
+            if doi:
+                identifiers["doi"] = doi
+            if pmid:
+                identifiers["pmid"] = pmid
+            if pmcid:
+                identifiers["pmcid"] = pmcid
+            full_text_url = ""
+            urls = ((item.get("fullTextUrlList") or {}).get("fullTextUrl") or [])
+            # Prefer open-access / PDF links when Europe PMC lists them.
+            for entry in urls:
+                candidate = str(entry.get("url") or "")
+                style = str(entry.get("documentStyle") or "").lower()
+                availability = str(entry.get("availability") or "").lower()
+                if not candidate:
+                    continue
+                if "pdf" in style or "open" in availability or entry.get("availabilityCode") == "OA":
+                    full_text_url = candidate
+                    break
+            if not full_text_url and urls:
+                full_text_url = str(urls[0].get("url") or "")
+            published = str(item.get("firstPublicationDate") or item.get("pubYear") or "")
+            if published and len(published) == 4 and published.isdigit():
+                published = _date([int(published)])
+            source_id = str(item.get("id") or pmid or doi or "unknown")
+            url = (
+                f"https://europepmc.org/article/{item.get('source', 'MED')}/{source_id}"
+                if source_id != "unknown"
+                else (f"https://doi.org/{doi}" if doi else "https://europepmc.org/")
+            )
+            papers.append(
+                _evidence(
+                    {
+                        "title": " ".join(str(item.get("title") or "").split()),
+                        "url": url,
+                        "abstract": abstract,
+                        "provider": self.name,
+                        "identifiers": identifiers,
+                        "published_at": published[:10] if published else "",
+                        "full_text_url": full_text_url,
+                        "retrieval": {
+                            "record": {
+                                "id": item.get("id"),
+                                "source": item.get("source"),
+                                "isOpenAccess": item.get("isOpenAccess"),
+                                "fullTextUrlList": item.get("fullTextUrlList"),
+                            },
+                            "venue": item.get("journalTitle") or "Europe PMC",
+                            "content_level": "abstract" if abstract else "metadata",
+                            "open_access": str(item.get("isOpenAccess") or ""),
+                            "full_text_url": full_text_url,
+                        },
+                    }
+                )
+            )
+        total = data.get("hitCount")
+        return ProviderResult(
+            papers,
+            int(total) if total is not None else None,
+            response.text,
+            self.endpoint,
+            params,
+        )
+
+
 def _aliases(evidence: Evidence) -> set[str]:
     identifiers = {key.lower(): value.lower() for key, value in evidence.identifiers.items()}
     aliases = {"url:" + evidence.url.rstrip("/").lower().replace("http://", "https://")}
     # A canonical record can outlive the query that connected DOI/arXiv aliases.
     # Retain every connection when it passes through a cache or persisted state.
     aliases.update(evidence.retrieval.get("identity_aliases", []))
-    for key in ("doi", "arxiv"):
+    for key in ("doi", "arxiv", "pmid", "pmcid"):
         if identifiers.get(key):
             value = identifiers[key]
             if key == "arxiv":
@@ -531,6 +862,8 @@ class Literature:
                 options.timeout_seconds, options.semantic_scholar_api_key_env
             ),
             "arxiv": ArxivProvider(options.timeout_seconds),
+            "pubmed": PubMedProvider(options.timeout_seconds),
+            "europe_pmc": EuropePMCProvider(options.timeout_seconds),
         }
         self.providers = (
             providers if providers is not None else [available[name] for name in options.providers]
@@ -557,6 +890,10 @@ class Literature:
             elif type(provider) is SemanticScholarProvider:
                 settings = {"timeout": provider.timeout, "api_key_env": provider.api_key_env}
             elif type(provider) is ArxivProvider:
+                settings = {"timeout": provider.timeout}
+            elif type(provider) is PubMedProvider:
+                settings = {"timeout": provider.timeout, "email": provider.email}
+            elif type(provider) is EuropePMCProvider:
                 settings = {"timeout": provider.timeout}
             else:
                 providers[str(index)] = extension_manifest({"provider": provider}, strict=True)

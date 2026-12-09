@@ -443,7 +443,7 @@ def _upstream_cutoff(value: str) -> str:
 
 # Minimum spacing per provider inside one worker (keyless S2 is about one request/second;
 # the arXiv adapter additionally enforces its own three-second spacing).
-PROVIDER_INTERVAL_SECONDS = {"semantic_scholar": 1.1, "arxiv": 3.0, "crossref": 0.2}
+PROVIDER_INTERVAL_SECONDS = {"semantic_scholar": 1.1, "arxiv": 3.0, "crossref": 0.2, "pubmed": 0.4, "europe_pmc": 0.25}
 TARGETED_RETRIEVAL = 5
 _STOPWORDS = {"the", "and", "for", "with", "from", "that", "this", "paper", "research"}
 

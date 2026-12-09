@@ -76,7 +76,7 @@ class QuotaWaitConfig(Model):
 
 class LiteratureConfig(Model):
     min_novelty_sources: int = Field(default=3, ge=2)
-    providers: list[str] = Field(default_factory=lambda: ["semantic_scholar", "arxiv", "crossref"])
+    providers: list[str] = Field(default_factory=lambda: ["pubmed", "europe_pmc", "semantic_scholar", "arxiv", "crossref"])
     results_per_provider: int = Field(default=12, ge=1, le=100)
     max_results: int = Field(default=40, ge=2, le=500)
     publication_cutoff: str = ""
